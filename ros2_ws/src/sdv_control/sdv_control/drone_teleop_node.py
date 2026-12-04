@@ -12,19 +12,20 @@ from std_msgs.msg import Bool, Float32, String
 
 KEY_HELP = """
 === ArduPilot Quadrotor Safe Teleop (ROS 2) ===
-  [t] 離陸 (Takeoff 0.5m)   [l] 着陸 (LAND)
-  [Space] 即時ホバリング     [x] / [Ctrl+C] 緊急停止 (Force Disarm)
-  [w/s] 前進 / 後退 (0.25m/s) [a/d] 左移動 / 右移動 (0.25m/s)
+  [t] 離陸 (Takeoff 0.85m)   [l] 着陸 (LAND)
+  [p] YOLOv8n 人物追従 ON/OFF [Space] 即時ホバリング
+  [x] / [Ctrl+C] 緊急停止 (Force Disarm)
+  [w/s] 前進 / 後退 (0.35m/s) [a/d] 左移動 / 右移動 (0.35m/s)
   [r/f] 上昇 / 下降 (0.20m/s) [q/e] 左旋回 / 右旋回 (0.40rad/s)
-  ※移動キーを離すと 0.35 秒後に自動停止します
+  ※移動キーを離すと 0.55 秒後に自動停止します
 ================================================
 """
 
 MOVE_BINDINGS = {
-    "w": (0.25, 0.0, 0.0, 0.0),
-    "s": (-0.25, 0.0, 0.0, 0.0),
-    "a": (0.0, 0.25, 0.0, 0.0),
-    "d": (0.0, -0.25, 0.0, 0.0),
+    "w": (0.35, 0.0, 0.0, 0.0),
+    "s": (-0.35, 0.0, 0.0, 0.0),
+    "a": (0.0, 0.35, 0.0, 0.0),
+    "d": (0.0, -0.35, 0.0, 0.0),
     "r": (0.0, 0.0, 0.20, 0.0),
     "f": (0.0, 0.0, -0.20, 0.0),
     "q": (0.0, 0.0, 0.0, 0.40),
@@ -39,6 +40,8 @@ class DroneTeleopNode(Node):
         self.pub_mode = self.create_publisher(String, "/drone/cmd_mode", 10)
         self.pub_vel = self.create_publisher(Twist, "/drone/cmd_vel", 10)
         self.pub_disarm = self.create_publisher(Bool, "/drone/force_disarm", 10)
+        self.pub_follow = self.create_publisher(Bool, "/drone/follow_enable", 10)
+        self.follow_on = False
 
         self.volt = 0.0
         self.alt_m = 0.0
@@ -91,6 +94,14 @@ class DroneTeleopNode(Node):
         t.angular.z = float(az)
         self.pub_vel.publish(t)
 
+    def set_follow(self, enable: bool):
+        self.follow_on = bool(enable)
+        m = Bool()
+        m.data = self.follow_on
+        self.pub_follow.publish(m)
+        tag = "ON" if self.follow_on else "OFF"
+        print(f"\r\n[CMD] PERSON FOLLOW -> {tag}\r\n", end="", flush=True)
+
     def send_emergency(self):
         b = Bool()
         b.data = True
@@ -118,13 +129,19 @@ def main(args=None):
 
             if rlist:
                 ch = sys.stdin.read(1).lower()
-                if ch == "\x03" or ch == "x":
+                if ch == "p":
+                    node.set_follow(not node.follow_on)
+                elif ch == "\x03" or ch == "x":
+                    if node.follow_on:
+                        node.set_follow(False)
                     node.send_emergency()
                     if ch == "\x03":
                         break
                 elif ch == "t":
-                    node.send_takeoff(0.55)
+                    node.send_takeoff(0.85)
                 elif ch == "l":
+                    if node.follow_on:
+                        node.set_follow(False)
                     moving = False
                     node.send_mode("LAND")
                 elif ch == " ":
@@ -132,12 +149,14 @@ def main(args=None):
                     node.send_mode("LOITER")
                     moving = False
                 elif ch in MOVE_BINDINGS:
+                    if node.follow_on:
+                        node.set_follow(False)
                     lx, ly, lz, az = MOVE_BINDINGS[ch]
                     node.send_vel(lx, ly, lz, az)
                     last_move_ts = now
                     moving = True
                     node.status_line(f"[VEL] {ch} ({lx:+.2f},{ly:+.2f})")
-            elif moving and (now - last_move_ts > 0.35):
+            elif moving and (now - last_move_ts > 0.55):
                 node.send_vel(0.0, 0.0, 0.0, 0.0)
                 moving = False
                 node.status_line("[AUTO-HOVER] stop")

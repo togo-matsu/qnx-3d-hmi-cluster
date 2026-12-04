@@ -30,3 +30,6 @@ venv/
 *.swp
 *~
 .vscode/
+*.pt
+*.tlog
+flight_*/

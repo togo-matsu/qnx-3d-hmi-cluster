@@ -21,6 +21,7 @@ setup(
     license='MIT',
     entry_points={
         'console_scripts': [
+            'drone_follow_node = sdv_control.drone_follow_node:main',
             'drone_teleop_node = sdv_control.drone_teleop_node:main',
             'drone_mavlink_node = sdv_control.drone_mavlink_node:main',
             'drone_camera_node = sdv_control.drone_camera_node:main',

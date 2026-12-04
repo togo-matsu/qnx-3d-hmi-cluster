@@ -147,7 +147,7 @@ class DroneMavlinkNode(Node):
             (74, 500000),   # VFR_HUD 5Hz
             (85, 500000),   # POSITION_TARGET_LOCAL_NED 5Hz
             (36, 500000),   # SERVO_OUTPUT_RAW 5Hz
-            (193, 500000),  # EKF_STATUS_REPORT 2Hz
+            (193, 100000),  # EKF_STATUS_REPORT 2Hz
             (1, 500000),    # SYS_STATUS: 2Hz
             (30, 100000),   # ATTITUDE: 10Hz
             (100, 100000),  # OPTICAL_FLOW: 10Hz
@@ -217,7 +217,7 @@ class DroneMavlinkNode(Node):
                 r_deg = abs(float(s.get("roll_deg", 0.0)))
                 p_deg = abs(float(s.get("pitch_deg", 0.0)))
                 rng_m = float(s.get("range_m", 0.0))
-                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.15) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
+                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.50) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
                     self._last_kill_t = time.time()
                     self._takeoff_abort = True
                     self._guided_hold_active = False
@@ -230,7 +230,7 @@ class DroneMavlinkNode(Node):
                 r_deg = abs(float(s.get("roll_deg", 0.0)))
                 p_deg = abs(float(s.get("pitch_deg", 0.0)))
                 rng_m = float(s.get("range_m", 0.0))
-                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.15) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
+                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.50) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
                     self._last_kill_t = time.time()
                     self._takeoff_abort = True
                     self._guided_hold_active = False
@@ -243,7 +243,7 @@ class DroneMavlinkNode(Node):
                 r_deg = abs(float(s.get("roll_deg", 0.0)))
                 p_deg = abs(float(s.get("pitch_deg", 0.0)))
                 rng_m = float(s.get("range_m", 0.0))
-                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.15) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.12):
+                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.50) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.12):
                     self._last_kill_t = time.time()
                     self._takeoff_abort = True
                     self._guided_hold_active = False
@@ -310,7 +310,7 @@ class DroneMavlinkNode(Node):
                 time.sleep(0.1)
             # Stage 2: フローが有効な 0.22m まで GUIDED 垂直降下 (0.18 m/s)
             self._emit_status('Soft Land 2/3: GUIDED vertical descent to 0.22m')
-            t_end = time.time() + 3.0
+            t_end = time.time() + 6.0
             while time.time() < t_end:
                 if self._soft_land_abort or not self.state.get('armed') or self.state.get('mode') != 'GUIDED':
                     return
@@ -414,7 +414,7 @@ class DroneMavlinkNode(Node):
         self.get_logger().info(f"Sent MODE command: {mode_str}")
 
     def on_takeoff(self, msg: Float32):
-        target_alt = max(0.3, min(1.5, float(msg.data) if msg.data > 0.0 else 0.5))
+        target_alt = max(0.35, min(1.20, float(msg.data) if msg.data > 0.0 else 0.85))
         threading.Thread(target=self._takeoff_sequence, args=(target_alt,), daemon=True).start()
 
     def _send_rc_override(self, ch1: int, ch2: int, ch3: int, ch4: int):
@@ -441,7 +441,7 @@ class DroneMavlinkNode(Node):
         if getattr(self, "_takeoff_busy", False):
             return
         self._takeoff_busy = True
-        target_alt = min(float(target_alt), 0.45)
+        target_alt = min(float(target_alt), 1.20)
         self._takeoff_abort = False
         if not self.state.get('armed'):
             for _ in range(5):
@@ -454,14 +454,17 @@ class DroneMavlinkNode(Node):
         self._cached_rc_trim = int(rc_trim)
         try:
             self._emit_status(f"Takeoff Stage1: climb -> GUIDED hover ({target_alt:.2f}m)")
-            for _ in range(6):
-                if self.state.get('mode') in ('ALT_HOLD', 'GUIDED'):
+            for _ in range(15):
+                if self._takeoff_abort:
+                    return
+                if self.state.get('mode') == 'ALT_HOLD':
                     break
-                self._send_mode('ALT_HOLD')
-                time.sleep(0.08)
-            if self.state.get('mode') not in ('ALT_HOLD', 'GUIDED'):
-                self._send_mode('GUIDED')
+                self._send_mode('ALT_HOLD', raw=True)
                 time.sleep(0.15)
+            if self.state.get('mode') != 'ALT_HOLD':
+                self._send_arm(False, force=True)
+                self._emit_status(f"Takeoff aborted: ALT_HOLD timeout (mode={self.state.get('mode')})")
+                return
             climb_start = time.time()
             reached_alt = False
             liftoff_t = None
@@ -471,7 +474,7 @@ class DroneMavlinkNode(Node):
                     return
 
                 cur_alt = max(0.0, float(self.state.get("range_m", 0.0)))
-                if cur_alt > 0.62:
+                if cur_alt > 1.30:
                     self._send_rc_override(0, 0, 0, 0)
                     self._send_mode("LAND")
                     self._emit_status(f"Safety LAND: ceiling reached ({cur_alt:.2f}m)")
@@ -508,24 +511,35 @@ class DroneMavlinkNode(Node):
 
             # 4. 目標高度付近でホバー維持(rc_trim)しながら POS_H_REL=OK を最大1.5秒待機 -> GUIDED 切替
             brake_start = time.time()
-            hover_wait_end = brake_start + 1.2
+            hover_wait_end = brake_start + 5.5
             switched_guided = False
+            last_mode_try = 0.0
             while time.time() < hover_wait_end:
                 if self._takeoff_abort or not self.state["armed"]:
                     self._send_rc_override(0, 0, 0, 0)
                     return
 
                 cur_alt = max(0.0, float(self.state.get("range_m", 0.0)))
-                if cur_alt > 0.62:
+                if cur_alt > 1.30:
                     break
 
-                self._send_rc_override(1500, 1500, rc_trim, 1500)
-                if self.ekf_pos_ok:
+                if abs(float(self.state.get("roll_deg", 0.0))) > 25.0 or abs(float(self.state.get("pitch_deg", 0.0))) > 25.0:
                     self._send_rc_override(0, 0, 0, 0)
-                    self._send_mode("GUIDED")
+                    self._send_arm(False, force=True)
+                    self._emit_status("Safety DISARM: excessive tilt during Stage2")
+                    return
+
+                if self.state.get("mode") == "GUIDED":
+                    self._send_rc_override(0, 0, 0, 0)
                     switched_guided = True
                     self._emit_status(f"Takeoff Stage2: POS_H_REL OK -> GUIDED hover at {cur_alt:.2f}m!")
                     break
+
+                self._send_rc_override(1500, 1500, rc_trim, 1500)
+                now_t = time.time()
+                if (self.ekf_pos_ok or (now_t - brake_start) > 2.2) and (now_t - last_mode_try) > 0.35:
+                    last_mode_try = now_t
+                    self._send_mode("GUIDED", raw=True)
                 time.sleep(0.05)
 
             if not switched_guided:
@@ -533,6 +547,38 @@ class DroneMavlinkNode(Node):
                 self._send_mode("LAND")
                 reason = "POS_H_REL not locked (Q<50?)" if reached_alt else "climb timeout"
                 self._emit_status(f"Safety LAND: {reason}")
+            else:
+                self._emit_status(f"Takeoff Stage3: GUIDED vertical climb -> {target_alt:.2f}m")
+                time.sleep(0.35)
+                t_climb = time.time() + 4.5
+                while time.time() < t_climb:
+                    if self._takeoff_abort or not self.state.get("armed") or self.state.get("mode") != "GUIDED":
+                        break
+                    cur_alt = float(self.state.get("range_m", 0.0))
+                    if cur_alt >= (target_alt - 0.05) or cur_alt > 1.25:
+                        break
+                    with self.mav_lock:
+                        self.mav.mav.set_position_target_local_ned_send(
+                            0, self.target_sys, self.target_comp,
+                            mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
+                            0b0000111111000111,
+                            0.0, 0.0, 0.0, 0.0, 0.0, -0.25,
+                            0.0, 0.0, 0.0, 0.0, 0.0,
+                        )
+                    time.sleep(0.08)
+                if not self._takeoff_abort and self.state.get("armed") and self.state.get("mode") == "GUIDED":
+                    for _ in range(3):
+                        with self.mav_lock:
+                            self.mav.mav.set_position_target_local_ned_send(
+                                0, self.target_sys, self.target_comp,
+                                mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
+                                0b0000111111000111,
+                                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                0.0, 0.0, 0.0, 0.0, 0.0,
+                            )
+                        time.sleep(0.05)
+                    self._guided_hold_active = True
+                    self._emit_status(f"Takeoff Stage3 COMPLETE: hover at {float(self.state.get('range_m', 0.0)):.2f}m")
         finally:
             self._takeoff_abort = False
             self._takeoff_busy = False
@@ -550,26 +596,34 @@ class DroneMavlinkNode(Node):
             self._emit_status("FORCE DISARM triggered -> Motors cut off")
 
     def on_vel(self, msg: Twist):
-        if abs(msg.linear.x) > 0.01 or abs(msg.linear.y) > 0.01 or abs(msg.linear.z) > 0.01 or abs(msg.angular.z) > 0.01:
-            self._guided_hold_active = False
+        is_moving = (
+            abs(msg.linear.x) > 0.01
+            or abs(msg.linear.y) > 0.01
+            or abs(msg.linear.z) > 0.01
+            or abs(msg.angular.z) > 0.01
+        )
+        self._guided_hold_active = not is_moving
+        if not self.state.get("armed") or self.state.get("mode") != "GUIDED":
+            return
         vx = float(msg.linear.x)
         vy = -float(msg.linear.y)
         vz = -float(msg.linear.z)
         yaw_rate = -float(msg.angular.z)
         type_mask = 0b0000011111000111
-        for _ in range(5):
-            if getattr(self, '_takeoff_abort', False):
-                break
-            with self.mav_lock:
+        with self.mav_lock:
+            if getattr(self.mav, "clients", None):
                 self.mav.mav.set_position_target_local_ned_send(
-                    0, self.target_sys, self.target_comp,
+                    0,
+                    self.target_sys,
+                    self.target_comp,
                     mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
-                    0b0000111111000111,
+                    type_mask,
                     0.0, 0.0, 0.0,
+                    vx, vy, vz,
                     0.0, 0.0, 0.0,
-                    0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, yaw_rate,
                 )
-            time.sleep(0.15)
+
     def rx_loop(self):
         while self.running and rclpy.ok():
             with self.mav_lock:
@@ -698,6 +752,13 @@ class DroneMavlinkNode(Node):
 
 
 def main(args=None):
+    import fcntl, sys
+    _lock_fp = open('/tmp/drone_mavlink_node.lock', 'w')
+    try:
+        fcntl.flock(_lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('[ERROR] drone_mavlink_node is already running. Exiting duplicate instance.', flush=True)
+        sys.exit(0)
     rclpy.init(args=args)
     node = DroneMavlinkNode()
     try:
