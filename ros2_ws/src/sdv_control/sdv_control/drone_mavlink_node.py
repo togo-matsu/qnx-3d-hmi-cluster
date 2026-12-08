@@ -1,7 +1,9 @@
 import os
 os.environ["MAVLINK20"] = "1"
 
+import glob
 import json
+import shutil
 import math
 import struct
 import threading
@@ -113,6 +115,13 @@ class DroneMavlinkNode(Node):
 
         log_dir = os.path.expanduser(f"~/flight_logs/flight_{time.strftime('%Y%m%d_%H%M%S')}")
         os.makedirs(log_dir, exist_ok=True)
+        # 直近5フライト分のみ保持し、古いフライトログフォルダを自動削除
+        old_dirs = sorted(
+            d for d in glob.glob(os.path.expanduser("~/flight_logs/flight_*"))
+            if os.path.isdir(d)
+        )[:-5]
+        for old_d in old_dirs:
+            shutil.rmtree(old_d, ignore_errors=True)
         self.flight_log_dir = log_dir
         self._tlog_fp = open(os.path.join(log_dir, "flight.tlog"), "wb", buffering=0)
         self._csv_fp = open(os.path.join(log_dir, "telemetry.csv"), "w", buffering=1)
@@ -217,41 +226,26 @@ class DroneMavlinkNode(Node):
                 r_deg = abs(float(s.get("roll_deg", 0.0)))
                 p_deg = abs(float(s.get("pitch_deg", 0.0)))
                 rng_m = float(s.get("range_m", 0.0))
-                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.50) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
+                ekf_m = float(s.get("ekf_alt", 0.0))
+                ekf_rel = ekf_m - float(getattr(self, "_ekf_alt_zero", 0.0))
+                # 転倒(>35度)のみ緊急モーター停止
+                if (r_deg > 35.0 or p_deg > 35.0) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
                     self._last_kill_t = time.time()
                     self._takeoff_abort = True
                     self._guided_hold_active = False
                     self._send_rc_override(0, 0, 0, 0)
                     self._send_arm(False, force=True)
-                    self._emit_status(f"EMERGENCY DISARM: R={r_deg:.1f} P={p_deg:.1f} rng={rng_m:.2f}m")
-            elif not s.get("armed"):
-                self._last_kill_t = 0.0
-            if s.get("armed") and getattr(self, "mav", None):
-                r_deg = abs(float(s.get("roll_deg", 0.0)))
-                p_deg = abs(float(s.get("pitch_deg", 0.0)))
-                rng_m = float(s.get("range_m", 0.0))
-                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.50) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
-                    self._last_kill_t = time.time()
+                    self._emit_status(f"EMERGENCY DISARM (TILT): R={r_deg:.1f} P={p_deg:.1f}")
+                # 高度超過(>1.80m)は空中カットせず安全な LAND へ移行
+                elif (rng_m > 1.80 or ekf_rel > 1.80) and s.get("mode") != "LAND" and (time.time() - getattr(self, "_last_ceil_t", 0.0) > 1.0):
+                    self._last_ceil_t = time.time()
                     self._takeoff_abort = True
                     self._guided_hold_active = False
-                    self._send_rc_override(0, 0, 0, 0)
-                    self._send_arm(False, force=True)
-                    self._emit_status(f"EMERGENCY DISARM: R={r_deg:.1f} P={p_deg:.1f} rng={rng_m:.2f}m")
+                    self._send_mode("LAND", raw=True)
+                    self._emit_status(f"CEILING GUARD (1.80m) -> LAND (rng={rng_m:.2f}m ekf={ekf_m:.2f}m)")
             elif not s.get("armed"):
                 self._last_kill_t = 0.0
-            if s.get("armed") and getattr(self, "mav", None):
-                r_deg = abs(float(s.get("roll_deg", 0.0)))
-                p_deg = abs(float(s.get("pitch_deg", 0.0)))
-                rng_m = float(s.get("range_m", 0.0))
-                if (r_deg > 30.0 or p_deg > 30.0 or rng_m > 1.50) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.12):
-                    self._last_kill_t = time.time()
-                    self._takeoff_abort = True
-                    self._guided_hold_active = False
-                    self._send_rc_override(0, 0, 0, 0)
-                    self._send_arm(False, force=True)
-                    self._emit_status(f"EMERGENCY DISARM: R={r_deg:.1f} P={p_deg:.1f} rng={rng_m:.2f}m")
-            elif not s.get("armed"):
-                self._last_kill_t = 0.0
+                self._ekf_alt_zero = float(s.get("ekf_alt", 0.0))
             self._csv_fp.write(
                 f"{time.time():.3f},{s.get('mode','')},{int(bool(s.get('armed',False)))},"
                 f"{s.get('voltage_v',0.0):.2f},{s.get('alt',0.0):.3f},{s.get('range_m',-1.0):.3f},"
@@ -308,14 +302,22 @@ class DroneMavlinkNode(Node):
                         0.0, 0.0, 0.0, 0.0, 0.0,
                     )
                 time.sleep(0.1)
-            # Stage 2: フローが有効な 0.22m まで GUIDED 垂直降下 (0.18 m/s)
-            self._emit_status('Soft Land 2/3: GUIDED vertical descent to 0.22m')
-            t_end = time.time() + 6.0
+            # Stage 2: 対地距離(床でも箱の上でも) 0.22m まで GUIDED 垂直降下 (0.00m抜け無視)
+            self._emit_status('Soft Land 2/3: GUIDED vertical descent to 0.22m AGL')
+            desc_hits = 0
+            t_end = time.time() + 8.0
             while time.time() < t_end:
                 if self._soft_land_abort or not self.state.get('armed') or self.state.get('mode') != 'GUIDED':
                     return
-                if float(self.state.get('range_m', 0.0)) <= 0.22:
-                    break
+                rng = float(self.state.get('range_m', 0.0))
+                has_ts = hasattr(self, '_last_valid_rng_ts')
+                rng_fresh = (time.time() - getattr(self, '_last_valid_rng_ts', 0.0) < 0.4) if has_ts else True
+                if rng_fresh and (0.008 <= rng <= 0.22):
+                    desc_hits += 1
+                    if desc_hits >= 4:
+                        break
+                else:
+                    desc_hits = 0
                 with self.mav_lock:
                     self.mav.mav.set_position_target_local_ned_send(
                         0, self.target_sys, self.target_comp,
@@ -325,25 +327,33 @@ class DroneMavlinkNode(Node):
                         0.0, 0.0, 0.0, 0.0, 0.0,
                     )
                 time.sleep(0.08)
-            # Stage 3: 0.22m以下はフローを無視するALT_HOLDで完全水平降下 -> 0.06m接地で即強制DISARM
-            self._emit_status('Soft Land 3/3: level ALT_HOLD touchdown -> instant DISARM')
+            # Stage 3: ALT_HOLD水平降下 -> 有効ToF<=0.06m 5連続 かつ 気圧高度の降下停止で安全DISARM
+            self._emit_status('Soft Land 3/3: level ALT_HOLD touchdown -> step-aware DISARM')
             rc_trim = int(getattr(self, '_cached_rc_trim', 1500))
             self._send_mode('ALT_HOLD', raw=True)
             touch_hits = 0
-            t_td = time.time() + 2.8
+            ekf_hist = []
+            t_td = time.time() + 3.8
             while time.time() < t_td:
                 if self._soft_land_abort or not self.state.get('armed'):
                     self._send_rc_override(0, 0, 0, 0)
                     return
                 rng = float(self.state.get('range_m', 0.0))
-                if rng <= 0.06:
+                ekf_alt = float(self.state.get('ekf_alt', self.state.get('alt', 0.0)))
+                ekf_hist.append(ekf_alt)
+                if len(ekf_hist) > 6:
+                    ekf_hist.pop(0)
+                stopped_desc = (len(ekf_hist) >= 5) and (abs(ekf_hist[-1] - ekf_hist[0]) <= 0.04)
+                has_ts = hasattr(self, '_last_valid_rng_ts')
+                rng_fresh = (time.time() - getattr(self, '_last_valid_rng_ts', 0.0) < 0.35) if has_ts else True
+                if rng_fresh and (0.008 <= rng <= 0.06) and stopped_desc:
                     touch_hits += 1
-                    if touch_hits >= 2:
+                    if touch_hits >= 5:
                         self._send_rc_override(0, 0, 0, 0)
                         for _ in range(4):
                             self._send_arm(False, force=True)
                             time.sleep(0.08)
-                        self._emit_status(f'Soft Land COMPLETE: touchdown DISARM at {rng:.2f}m')
+                        self._emit_status(f'Soft Land COMPLETE: touchdown DISARM at rng={rng:.2f}m ekf={ekf_alt:.2f}m')
                         return
                 else:
                     touch_hits = 0
@@ -351,6 +361,7 @@ class DroneMavlinkNode(Node):
                 time.sleep(0.05)
             self._send_rc_override(0, 0, 0, 0)
             if not self._soft_land_abort and self.state.get('armed'):
+                self._emit_status('Soft Land fallback -> native LAND')
                 self._send_mode('LAND', raw=True)
         finally:
             self._soft_land_busy = False

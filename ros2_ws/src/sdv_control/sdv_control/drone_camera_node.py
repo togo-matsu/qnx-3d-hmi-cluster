@@ -18,7 +18,7 @@ class DroneCameraNode(Node):
     def __init__(self):
         super().__init__("drone_camera_node")
         self.declare_parameter("udp_port", 5600)
-        self.declare_parameter("flip_mode", "none")
+        self.declare_parameter("flip_mode", "rotate180")
         self.port = int(self.get_parameter("udp_port").value)
         self.flip_mode = str(self.get_parameter("flip_mode").value)
 
