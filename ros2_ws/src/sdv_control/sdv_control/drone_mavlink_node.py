@@ -288,9 +288,9 @@ class DroneMavlinkNode(Node):
         self._soft_land_abort = False
         self._guided_hold_active = False
         try:
-            # Stage 1: GUIDEDで水平速度をゼロに制動 (0.6s)
-            self._emit_status('Soft Land 1/3: horizontal brake in GUIDED')
-            for _ in range(6):
+            # Stage 1: GUIDEDで水平ブレーキ (0.4s)
+            self._emit_status('Soft Land 1/3: GUIDED brake')
+            for _ in range(4):
                 if self._soft_land_abort or not self.state.get('armed') or self.state.get('mode') != 'GUIDED':
                     return
                 with self.mav_lock:
@@ -302,66 +302,58 @@ class DroneMavlinkNode(Node):
                         0.0, 0.0, 0.0, 0.0, 0.0,
                     )
                 time.sleep(0.1)
-            # Stage 2: 対地距離(床でも箱の上でも) 0.22m まで GUIDED 垂直降下 (0.00m抜け無視)
-            self._emit_status('Soft Land 2/3: GUIDED vertical descent to 0.22m AGL')
-            desc_hits = 0
+            # Stage 2: 床直前 (0.12m) まで GUIDED 位置ロックで垂直降下
+            self._emit_status('Soft Land 2/3: GUIDED descent to 0.12m')
             t_end = time.time() + 8.0
             while time.time() < t_end:
                 if self._soft_land_abort or not self.state.get('armed') or self.state.get('mode') != 'GUIDED':
                     return
                 rng = float(self.state.get('range_m', 0.0))
                 has_ts = hasattr(self, '_last_valid_rng_ts')
-                rng_fresh = (time.time() - getattr(self, '_last_valid_rng_ts', 0.0) < 0.4) if has_ts else True
-                if rng_fresh and (0.008 <= rng <= 0.22):
-                    desc_hits += 1
-                    if desc_hits >= 4:
-                        break
-                else:
-                    desc_hits = 0
+                rng_fresh = (time.time() - getattr(self, '_last_valid_rng_ts', 0.0) < 0.35) if has_ts else True
+                if rng_fresh and (0.008 <= rng <= 0.12):
+                    break
+                vz_cmd = 0.12 if (rng_fresh and rng <= 0.25) else 0.18
                 with self.mav_lock:
                     self.mav.mav.set_position_target_local_ned_send(
                         0, self.target_sys, self.target_comp,
                         mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
                         0b0000111111000111,
-                        0.0, 0.0, 0.0, 0.0, 0.0, 0.18,
+                        0.0, 0.0, 0.0, 0.0, 0.0, vz_cmd,
                         0.0, 0.0, 0.0, 0.0, 0.0,
                     )
-                time.sleep(0.08)
-            # Stage 3: ALT_HOLD水平降下 -> 有効ToF<=0.06m 5連続 かつ 気圧高度の降下停止で安全DISARM
-            self._emit_status('Soft Land 3/3: level ALT_HOLD touchdown -> step-aware DISARM')
+                time.sleep(0.05)
+            # Stage 3: 残り数cmを ALT_HOLD(水平維持のみ) で接地し 0.04s 判定で即 DISARM
+            self._emit_status('Soft Land 3/3: level ALT_HOLD touchdown -> instant DISARM')
             rc_trim = int(getattr(self, '_cached_rc_trim', 1500))
             self._send_mode('ALT_HOLD', raw=True)
             touch_hits = 0
-            ekf_hist = []
-            t_td = time.time() + 3.8
+            t_td = time.time() + 2.5
             while time.time() < t_td:
                 if self._soft_land_abort or not self.state.get('armed'):
                     self._send_rc_override(0, 0, 0, 0)
                     return
                 rng = float(self.state.get('range_m', 0.0))
-                ekf_alt = float(self.state.get('ekf_alt', self.state.get('alt', 0.0)))
-                ekf_hist.append(ekf_alt)
-                if len(ekf_hist) > 6:
-                    ekf_hist.pop(0)
-                stopped_desc = (len(ekf_hist) >= 5) and (abs(ekf_hist[-1] - ekf_hist[0]) <= 0.04)
+                r_now = abs(float(self.state.get('roll_deg', 0.0)))
+                p_now = abs(float(self.state.get('pitch_deg', 0.0)))
                 has_ts = hasattr(self, '_last_valid_rng_ts')
                 rng_fresh = (time.time() - getattr(self, '_last_valid_rng_ts', 0.0) < 0.35) if has_ts else True
-                if rng_fresh and (0.008 <= rng <= 0.06) and stopped_desc:
+                # 接地 (<=0.060m) または 接地直前(<=0.13m)での 8度超傾きを検知したら即モーター停止
+                if rng_fresh and ((0.008 <= rng <= 0.060) or (rng <= 0.13 and (r_now > 8.0 or p_now > 8.0))):
                     touch_hits += 1
-                    if touch_hits >= 5:
+                    if touch_hits >= 2:
                         self._send_rc_override(0, 0, 0, 0)
                         for _ in range(4):
                             self._send_arm(False, force=True)
-                            time.sleep(0.08)
-                        self._emit_status(f'Soft Land COMPLETE: touchdown DISARM at rng={rng:.2f}m ekf={ekf_alt:.2f}m')
+                            time.sleep(0.05)
+                        self._emit_status(f'Soft Land COMPLETE: DISARM at rng={rng:.2f}m P={p_now:.1f}deg')
                         return
                 else:
                     touch_hits = 0
-                self._send_rc_override(1500, 1500, max(1100, rc_trim - 120), 1500)
-                time.sleep(0.05)
+                self._send_rc_override(1500, 1500, max(1100, rc_trim - 130), 1500)
+                time.sleep(0.04)
             self._send_rc_override(0, 0, 0, 0)
             if not self._soft_land_abort and self.state.get('armed'):
-                self._emit_status('Soft Land fallback -> native LAND')
                 self._send_mode('LAND', raw=True)
         finally:
             self._soft_land_busy = False
@@ -476,6 +468,7 @@ class DroneMavlinkNode(Node):
                 self._send_arm(False, force=True)
                 self._emit_status(f"Takeoff aborted: ALT_HOLD timeout (mode={self.state.get('mode')})")
                 return
+            base_alt = max(0.0, float(self.state.get('range_m', 0.0)))
             climb_start = time.time()
             reached_alt = False
             liftoff_t = None
@@ -498,12 +491,12 @@ class DroneMavlinkNode(Node):
                 elapsed = time.time() - climb_start
                 # 最初の1.2秒でホバー基準へ滑らかに上げ、その後 +220 (~25cm/s) でゆっくり上昇
                 # 異常傾斜(25度超)を検知したら反転前に即座にモーター停止
-                if cur_alt > 0.05 and liftoff_t is None:
+                if cur_alt > (base_alt + 0.04) and liftoff_t is None:
                     liftoff_t = time.time()
-                if liftoff_t is not None and cur_alt < 0.20 and (time.time() - liftoff_t) > 1.5:
+                if liftoff_t is not None and cur_alt < (base_alt + 0.18) and (time.time() - liftoff_t) > 2.8:
                     self._send_rc_override(0, 0, 0, 0)
                     self._send_arm(False, force=True)
-                    self._emit_status("Safety DISARM: ground-effect stall (>1.5s below 0.20m)")
+                    self._emit_status(f"Safety DISARM: ground-effect stall (rng={cur_alt:.2f}m)")
                     return
                 tilt_lim = 15.0 if cur_alt < 0.25 else 25.0
                 if abs(float(self.state.get("roll_deg", 0.0))) > tilt_lim or abs(float(self.state.get("pitch_deg", 0.0))) > tilt_lim:
@@ -512,10 +505,10 @@ class DroneMavlinkNode(Node):
                     self._emit_status(f"Safety DISARM: excessive tilt (>{tilt_lim:.0f}deg) at {cur_alt:.2f}m")
                     return
 
-                if cur_alt < 0.16:
-                    ch3 = int(min(rc_max - 180, rc_trim + 260))
+                if cur_alt < (base_alt + 0.18):
+                    ch3 = int(min(rc_max - 60, rc_trim + 320 + elapsed * 90))
                 else:
-                    ch3 = int(min(rc_max - 240, rc_trim + 170))
+                    ch3 = int(min(rc_max - 140, rc_trim + 165))
 
                 self._send_rc_override(1500, 1500, ch3, 1500)
                 time.sleep(0.05)
@@ -560,8 +553,19 @@ class DroneMavlinkNode(Node):
                 self._emit_status(f"Safety LAND: {reason}")
             else:
                 self._emit_status(f"Takeoff Stage3: GUIDED vertical climb -> {target_alt:.2f}m")
-                time.sleep(0.35)
-                t_climb = time.time() + 4.5
+                for _ in range(10):
+                    if self._takeoff_abort or not self.state.get("armed") or self.state.get("mode") != "GUIDED":
+                        break
+                    with self.mav_lock:
+                        self.mav.mav.set_position_target_local_ned_send(
+                            0, self.target_sys, self.target_comp,
+                            mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
+                            0b0000111111000111,
+                            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                            0.0, 0.0, 0.0, 0.0, 0.0,
+                        )
+                    time.sleep(0.10)
+                t_climb = time.time() + 7.5
                 while time.time() < t_climb:
                     if self._takeoff_abort or not self.state.get("armed") or self.state.get("mode") != "GUIDED":
                         break
@@ -573,7 +577,7 @@ class DroneMavlinkNode(Node):
                             0, self.target_sys, self.target_comp,
                             mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
                             0b0000111111000111,
-                            0.0, 0.0, 0.0, 0.0, 0.0, -0.25,
+                            0.0, 0.0, 0.0, 0.0, 0.0, -0.32,
                             0.0, 0.0, 0.0, 0.0, 0.0,
                         )
                     time.sleep(0.08)
