@@ -202,6 +202,7 @@ class DroneTofNode(Node):
             left_m = robust_sector_min(filtered[:, 0:3])
             center_m = robust_sector_min(filtered[:, 2:6])
             right_m = robust_sector_min(filtered[:, 5:8])
+            cols_m = [round(robust_sector_min(filtered[:, c:c + 1]), 3) for c in range(8)]
             min_m = min(left_m, center_m, right_m)
 
             if min_m < 0.52:
@@ -238,6 +239,7 @@ class DroneTofNode(Node):
                 "left_m": round(left_m, 3),
                 "center_m": round(center_m, 3),
                 "right_m": round(right_m, 3),
+                "cols_m": cols_m,
             })
             self.pub_status.publish(st_msg)
 

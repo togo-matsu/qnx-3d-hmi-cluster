@@ -160,7 +160,7 @@ class TelloVisionNode(Node):
 
                 if area_ratio > best_person_area:
                     best_person_area = area_ratio
-                    best_person = (x1, y1, x2, y2, area_ratio)
+                    best_person = (x1, y1, x2, y2, area_ratio, conf)
 
             if raw_risk == 2:
                 self.danger_streak += 1
@@ -197,8 +197,10 @@ class TelloVisionNode(Node):
             lx, az = 0.0, 0.0
             err_x = 0.0
             p_area = 0.0
+            p_conf = 0.0
             if active_person is not None:
-                x1, y1, x2, y2, p_area = active_person
+                x1, y1, x2, y2, p_area = active_person[:5]
+                p_conf = float(active_person[5]) if len(active_person) >= 6 else 1.0
                 cx = 0.5 * (x1 + x2)
                 cy = 0.5 * (y1 + y2)
                 err_x = (cx - 0.5 * w) / (0.5 * w)
@@ -248,7 +250,7 @@ class TelloVisionNode(Node):
             m_st = String()
             m_st.data = json.dumps({
                 'risk': risk, 'person': (confirmed_person is not None),
-                'area': round(p_area, 3), 'err_x': round(err_x, 3),
+                'area': round(p_area, 3), 'conf': round(p_conf, 3), 'err_x': round(err_x, 3),
                 'lx': round(lx, 3), 'az': round(az, 3), 'fps': round(fps, 1),
             })
             self.pub_status.publish(m_st)
