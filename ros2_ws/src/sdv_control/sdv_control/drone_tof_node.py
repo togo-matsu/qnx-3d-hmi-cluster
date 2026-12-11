@@ -1,4 +1,5 @@
 import json
+import math
 import socket
 import struct
 import threading
@@ -14,6 +15,14 @@ from std_msgs.msg import Int32, String
 
 MAGIC = b"\xbb\x66"
 MAX_RANGE_M = 4.0
+
+# VL53L8CX 垂直FOV 45度 -> 8行それぞれの中心仰角 [deg] (r=0:上端 +19.7°, r=7:下端 -19.7°)
+ROW_ELEV_DEG = np.array([19.6875 - r * 5.625 for r in range(8)], dtype=np.float32)
+
+# 底面レンジファインダから VL53L8CX までの高さオフセットと床面除外しきい値
+Z_SENSOR_OFFSET_M = 0.06
+FLOOR_Z_THRESH_M = 0.12
+FLOOR_DIST_LIMIT_M = 1.00
 
 
 def robust_sector_min(arr: np.ndarray) -> float:
@@ -38,12 +47,28 @@ class DroneTofNode(Node):
         self.pub_range = self.create_publisher(Range, "/drone/tof/min_range", 10)
         self.pub_img = self.create_publisher(Image, "/drone/tof/debug_image", 10)
 
+        self.create_subscription(String, "/drone/state", self.on_drone_state, 10)
+        self.alt_m = 0.06
+        self.pitch_deg = 0.0
+        self.last_state_ts = 0.0
+
         self.running = True
         self.rx_thread = threading.Thread(target=self.udp_loop, daemon=True)
         self.rx_thread.start()
         self.get_logger().info(
-            f"Drone ToF 8x8 Node listening on UDP :{self.port} (full 8x8 + debug_image, rotate_deg={self.rotate_deg})"
+            f"Drone ToF 8x8 Node listening on UDP :{self.port} (full 8x8 3D floor-z filter, rotate_deg={self.rotate_deg})"
         )
+
+    def on_drone_state(self, msg: String):
+        try:
+            d = json.loads(msg.data)
+            rng = float(d.get("range_m", -1.0))
+            if rng >= 0.0:
+                self.alt_m = rng
+            self.pitch_deg = float(d.get("pitch_deg", 0.0))
+            self.last_state_ts = time.time()
+        except Exception:
+            pass
 
     def _rotate_grid(self, grid: np.ndarray) -> np.ndarray:
         if self.rotate_deg == 90:
@@ -54,7 +79,38 @@ class DroneTofNode(Node):
             return np.rot90(grid, 1)
         return grid
 
-    def _render_heatmap(self, grid: np.ndarray, left_m: float, center_m: float, right_m: float, risk: int) -> np.ndarray:
+    def _build_active_mask(self, grid: np.ndarray) -> tuple[np.ndarray, int, bool]:
+        """距離1.0m未満かつ床面高さ(<=0.12m)のセルだけを除外し、上空では全64ゾーンをフル開放"""
+        mask = np.ones((8, 8), dtype=bool)
+        has_state = (time.time() - self.last_state_ts) <= 2.0
+        if not has_state:
+            return mask, 64, False
+
+        z_sensor = max(0.04, float(self.alt_m)) + Z_SENSOR_OFFSET_M
+        pitch = float(self.pitch_deg)
+
+        for r in range(8):
+            theta_deg = float(ROW_ELEV_DEG[r]) + pitch
+            sin_th = math.sin(math.radians(theta_deg))
+            if sin_th < -0.02:
+                z_hit = z_sensor + grid[r, :] * sin_th
+                is_floor = (grid[r, :] < FLOOR_DIST_LIMIT_M) & (z_hit <= FLOOR_Z_THRESH_M)
+                mask[r, is_floor] = False
+
+        active_cells = int(np.count_nonzero(mask))
+        return mask, active_cells, True
+
+    def _render_heatmap(
+        self,
+        grid: np.ndarray,
+        mask: np.ndarray,
+        left_m: float,
+        center_m: float,
+        right_m: float,
+        risk: int,
+        active_cells: int,
+        has_state: bool,
+    ) -> np.ndarray:
         cell = 48
         hdr_h = 44
         w = cell * 8
@@ -62,12 +118,14 @@ class DroneTofNode(Node):
         canvas = np.full((h, w, 3), 25, dtype=np.uint8)
 
         hdr_color = (60, 60, 255) if risk == 2 else ((40, 220, 255) if risk == 1 else (120, 240, 120))
-        hdr_text = f"L:{left_m:.2f} C:{center_m:.2f} R:{right_m:.2f}m [cm]"
-        cv2.putText(canvas, hdr_text, (8, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.56, hdr_color, 2, cv2.LINE_AA)
+        h_str = f"H:{self.alt_m:.2f}" if has_state else "H:--"
+        hdr_text = f"L:{left_m:.1f} C:{center_m:.1f} R:{right_m:.1f} {h_str} [{active_cells}]"
+        cv2.putText(canvas, hdr_text, (6, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.48, hdr_color, 2, cv2.LINE_AA)
 
         for r in range(8):
             for c in range(8):
                 d = float(grid[r, c])
+                is_active = bool(mask[r, c])
                 x0 = c * cell
                 y0 = hdr_h + r * cell
                 x1 = x0 + cell
@@ -77,20 +135,23 @@ class DroneTofNode(Node):
                     bg = (45, 45, 45)
                     fg = (140, 140, 140)
                     label = "--"
+                elif not is_active:
+                    bg = (38, 38, 52)
+                    fg = (130, 130, 160)
+                    label = f"{int(round(d * 100))}"
                 elif d < 0.38:
-                    bg = (30, 30, 230)      # 赤: 緊急後退 (<38cm)
+                    bg = (30, 30, 230)
                     fg = (255, 255, 255)
                     label = f"{int(round(d * 100))}"
                 elif d < 0.52:
-                    bg = (15, 115, 245)     # 橙: 前進停止 (<52cm)
+                    bg = (15, 115, 245)
                     fg = (255, 255, 255)
                     label = f"{int(round(d * 100))}"
                 elif d < 0.95:
-                    bg = (25, 205, 235)     # 黄: 減速注意 (<95cm)
+                    bg = (25, 205, 235)
                     fg = (15, 15, 15)
                     label = f"{int(round(d * 100))}"
                 else:
-                    # 0.95m〜4.0m を緑〜青へグラデーション
                     ratio = min(1.0, (d - 0.95) / 2.5)
                     bg = (int(40 + 130 * ratio), int(165 - 65 * ratio), int(55 - 25 * ratio))
                     fg = (245, 245, 245)
@@ -102,7 +163,6 @@ class DroneTofNode(Node):
                 ty = y0 + (cell + th) // 2
                 cv2.putText(canvas, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.45, fg, 1, cv2.LINE_AA)
 
-        # L / C / R の区切り線 (c=3 と c=5) を白線で強調
         for split_c in (3, 5):
             sx = split_c * cell
             cv2.line(canvas, (sx, hdr_h), (sx, h), (220, 220, 220), 2)
@@ -136,9 +196,12 @@ class DroneTofNode(Node):
             grid[(grid <= 0.005) | (grid > MAX_RANGE_M)] = MAX_RANGE_M
             grid = self._rotate_grid(grid)
 
-            left_m = robust_sector_min(grid[:, 0:3])
-            center_m = robust_sector_min(grid[:, 2:6])
-            right_m = robust_sector_min(grid[:, 5:8])
+            mask, active_cells, has_state = self._build_active_mask(grid)
+            filtered = np.where(mask, grid, MAX_RANGE_M)
+
+            left_m = robust_sector_min(filtered[:, 0:3])
+            center_m = robust_sector_min(filtered[:, 2:6])
+            right_m = robust_sector_min(filtered[:, 5:8])
             min_m = min(left_m, center_m, right_m)
 
             if min_m < 0.52:
@@ -169,6 +232,7 @@ class DroneTofNode(Node):
                 "connected": True,
                 "seq": int(seq),
                 "valid_zones": int(valid_cnt),
+                "active_cells": int(active_cells),
                 "risk": int(risk),
                 "min_m": round(min_m, 3),
                 "left_m": round(left_m, 3),
@@ -177,8 +241,7 @@ class DroneTofNode(Node):
             })
             self.pub_status.publish(st_msg)
 
-            # 8x8 ヒートマップ画像を配信
-            vis = self._render_heatmap(grid, left_m, center_m, right_m, risk)
+            vis = self._render_heatmap(grid, mask, left_m, center_m, right_m, risk, active_cells, has_state)
             ih, iw = vis.shape[:2]
             img_msg = Image()
             img_msg.header.stamp = stamp
@@ -196,7 +259,7 @@ class DroneTofNode(Node):
             if now - last_log >= 5.0:
                 hz = pkt_cnt / (now - last_log)
                 self.get_logger().info(
-                    f"ToF 8x8 @ {hz:.1f}Hz | valid={valid_cnt}/64 | "
+                    f"ToF 8x8 @ {hz:.1f}Hz | active={active_cells}/64 (H={self.alt_m:.2f}m, state={has_state}) | "
                     f"L={left_m:.2f}m C={center_m:.2f}m R={right_m:.2f}m (risk={risk})"
                 )
                 pkt_cnt = 0
