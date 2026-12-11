@@ -5,31 +5,39 @@ from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool, Int32, String
 
-# 160°広角レンズ・20Hz 高速旋回 + ロスト振り向き + 0.70〜0.95m 追従パラメータ
-AREA_HOLD_MIN = 0.085     # 約0.95m: これ未満で前進接近
-AREA_HOLD_MAX = 0.145     # 約0.70m: これ超過で後退離脱 (前verより約0.2m遠ざけ)
-AREA_LENS_LIMIT = 0.350   # 至近距離: 旋回せず真っ直ぐ最大後退
-MIN_VALID_AREA = 0.015    # 最小有効面積
+# 160°広角レンズ・旋回/前後分離型 0.50〜0.70m 追従パラメータ
+AREA_HOLD_MIN = 0.130
+AREA_HOLD_MAX = 0.240
+AREA_LENS_LIMIT = 0.500
+MIN_VALID_AREA = 0.015
 
-MAX_FWD_MPS = 0.45        # 最大前進速度 [m/s]
-MIN_FWD_MPS = 0.18        # 最小前進速度 [m/s]
-MAX_BACK_MPS = 0.42       # 最大後退速度 [m/s]
-MIN_BACK_MPS = 0.18       # 最小後退速度 [m/s]
+MAX_FWD_MPS = 0.32
+MIN_FWD_MPS = 0.10
+MAX_BACK_MPS = 0.32
+MIN_BACK_MPS = 0.12
 
-DEADBAND_X = 0.04         # 水平中心の不感帯 (±4%で即反応)
-YAW_GAIN = 2.80           # 旋回比例ゲイン (高レスポンス)
-MIN_YAW_RAD = 0.40        # 最小旋回速度 [rad/s]
-MAX_YAW_RAD = 2.00        # 最大旋回速度 [rad/s] (約115 deg/s)
+DEADBAND_X = 0.07
+TURN_ONLY_ERR_X = 0.28
+YAW_SLOPE = 1.85
+MAX_YAW_RAD = 1.25
+RETREAT_MAX_YAW = 0.30
 
-RETREAT_TURN_ONLY_X = 0.42 # これ以上横にズレている時は後退せず旋回優先(コーヒーカップ防止)
-RETREAT_MAX_YAW = 0.65     # 後退中の最大旋回速度 [rad/s]
+PERSON_HOLD_S = 0.45
+EDGE_ERR_THRESH = 0.40
+EDGE_SEARCH_S = 1.20
+EDGE_SEARCH_YAW = 1.00
 
-VX_LOSS_BRAKE_S = 0.15    # 人物が消えたら 0.15s で即座に vx=0 ブレーキ
-TURN_MEM_ERR_X = 0.12     # これ以上の横ズレがあれば左右方向を記憶
-TURN_MEM_DX = 0.06        # 1フレームでこれ以上横へ動いたら進行方向を記憶
-TURN_SEARCH_S = 2.20      # ロスト時に「その場振り向き」を継続する最大時間 [s] (約230度)
-TURN_SEARCH_YAW = 1.85    # 振り向き旋回速度 [rad/s] (約106 deg/s)
-VISION_TIMEOUT_S = 0.60   # 映像トピック途絶時の自動停止時間 [s]
+BLIND_RETREAT_S = 0.70
+BLIND_RETREAT_MPS = 0.25
+VISION_TIMEOUT_S = 0.60
+
+# VL53L8CX 8x8 ToF 障害物回避しきい値 [m]
+TOF_TIMEOUT_S = 0.50
+TOF_STOP_DIST_M = 0.52      # これ未満で前進ブロック
+TOF_SLOW_DIST_M = 0.95      # これ未満で前進速度を比例減速
+TOF_EMERGENCY_BACK_M = 0.38 # これ未満で自動後退
+TOF_SIDE_DODGE_M = 0.55     # 片側障害物への横回避しきい値
+TOF_DODGE_VY_MPS = 0.18     # 横回避スライド速度 [m/s]
 
 
 def clamp_with_min(val: float, min_mag: float, max_mag: float) -> float:
@@ -51,6 +59,7 @@ class DroneFollowNode(Node):
 
         self.create_subscription(String, "/drone/vision/status", self.on_vision_status, 10)
         self.create_subscription(Int32, "/drone/vision/risk_level", self.on_risk, 10)
+        self.create_subscription(String, "/drone/tof/status", self.on_tof_status, 10)
         self.create_subscription(Bool, "/drone/follow_enable", self.on_enable, 10)
         self.create_subscription(String, "/drone/state", self.on_state, 10)
 
@@ -62,18 +71,24 @@ class DroneFollowNode(Node):
         self.person_detected = False
         self.area = 0.0
         self.err_x = 0.0
-        self.prev_err_x = 0.0
-        self.last_seen_dir = 0.0
+        self.last_edge_dir = 0.0
+        self.last_edge_ts = 0.0
         self.last_vision_ts = 0.0
         self.last_person_ts = 0.0
+        self.last_close_ts = 0.0
         self.last_log_ts = 0.0
 
-        # 20Hz (0.05s周期) で高速応答
-        self.create_timer(0.05, self.on_timer_20hz)
+        # ToF 状態
+        self.last_tof_ts = 0.0
+        self.tof_valid_zones = 0
+        self.tof_min_m = 4.0
+        self.tof_left_m = 4.0
+        self.tof_center_m = 4.0
+        self.tof_right_m = 4.0
+
+        self.create_timer(0.10, self.on_timer_10hz)
         self.get_logger().info(
-            f"Drone Follow Node ready (20Hz fast-yaw+turn-search: hold={AREA_HOLD_MIN:.3f}..{AREA_HOLD_MAX:.3f}, "
-            f"fwd<={MAX_FWD_MPS}m/s, back<={MAX_BACK_MPS}m/s, yaw={MIN_YAW_RAD}..{MAX_YAW_RAD}rad/s, "
-            f"search={TURN_SEARCH_YAW}rad/s/{TURN_SEARCH_S}s, yaw_sign={self.yaw_sign:+.1f})"
+            f"Drone Follow Node ready (+VL53L8CX 8x8 ToF Avoidance: stop<{TOF_STOP_DIST_M}m, back<{TOF_EMERGENCY_BACK_M}m)"
         )
 
     def _emit(self, text: str):
@@ -102,8 +117,7 @@ class DroneFollowNode(Node):
             return
         if req:
             self.enabled = True
-            self.last_seen_dir = 0.0
-            self._emit("[FOLLOW] ENABLED (20Hz Fast Yaw + Turn-Around Search ON)")
+            self._emit("[FOLLOW] ENABLED (Vision + 8x8 ToF Obstacle Avoidance ON)")
         else:
             self.enabled = False
             self._send_stop()
@@ -111,6 +125,18 @@ class DroneFollowNode(Node):
 
     def on_risk(self, msg: Int32):
         self.risk = int(msg.data)
+
+    def on_tof_status(self, msg: String):
+        try:
+            d = json.loads(msg.data)
+            self.last_tof_ts = time.time()
+            self.tof_valid_zones = int(d.get("valid_zones", 0))
+            self.tof_min_m = float(d.get("min_m", 4.0))
+            self.tof_left_m = float(d.get("left_m", 4.0))
+            self.tof_center_m = float(d.get("center_m", 4.0))
+            self.tof_right_m = float(d.get("right_m", 4.0))
+        except Exception:
+            pass
 
     def on_vision_status(self, msg: String):
         try:
@@ -121,74 +147,106 @@ class DroneFollowNode(Node):
             area = float(d.get("area", 0.0))
             err_x = float(d.get("err_x", 0.0))
             if has_p and area >= MIN_VALID_AREA:
-                dx = err_x - self.prev_err_x if (now - self.last_person_ts) < 0.4 else 0.0
-                self.prev_err_x = err_x
                 self.person_detected = True
                 self.area = area
                 self.err_x = err_x
                 self.last_person_ts = now
-                # 画面中央付近でも直前の左右位置・横移動方向を消さずに記憶
-                if abs(err_x) >= TURN_MEM_ERR_X:
-                    self.last_seen_dir = 1.0 if err_x > 0.0 else -1.0
-                elif abs(dx) >= TURN_MEM_DX:
-                    self.last_seen_dir = 1.0 if dx > 0.0 else -1.0
+                if area >= AREA_HOLD_MAX and abs(err_x) <= 0.35:
+                    self.last_close_ts = now
+                if abs(err_x) >= EDGE_ERR_THRESH:
+                    self.last_edge_dir = 1.0 if err_x > 0.0 else -1.0
+                    self.last_edge_ts = now
             else:
                 self.person_detected = False
         except Exception:
             pass
 
+    def _apply_tof_safety(self, vx: float, vy: float, az: float, tag: str):
+        now = time.time()
+        if (now - self.last_tof_ts) > TOF_TIMEOUT_S or self.tof_valid_zones < 3:
+            return vx, vy, az, tag
+
+        c_m = self.tof_center_m
+        l_m = self.tof_left_m
+        r_m = self.tof_right_m
+        m_m = self.tof_min_m
+
+        # 1. 至近距離 (<0.38m) 緊急後退
+        if m_m < TOF_EMERGENCY_BACK_M:
+            vx = min(vx, -0.16)
+            tag = f"TOF_BACK({m_m:.2f}m)"
+        # 2. 前方障害物ブロック (<0.52m): 視覚追従の前進指令を停止
+        elif c_m < TOF_STOP_DIST_M or m_m < (TOF_STOP_DIST_M - 0.05):
+            if vx > 0.0:
+                vx = 0.0
+                tag = f"TOF_STOP({c_m:.2f}m)"
+        # 3. 接近減速 (0.52m〜0.95m)
+        elif vx > 0.0 and c_m < TOF_SLOW_DIST_M:
+            scale = max(0.25, (c_m - TOF_STOP_DIST_M) / (TOF_SLOW_DIST_M - TOF_STOP_DIST_M))
+            vx = vx * scale
+            tag = f"{tag}+TOF_SLOW({c_m:.2f}m)"
+
+        # 4. 左右非対称な近接障害物 (<0.55m) がある場合、空いている方向へ横回避 (+vy=左, -vy=右)
+        if min(l_m, r_m) < TOF_SIDE_DODGE_M and abs(l_m - r_m) > 0.16:
+            if r_m < l_m and l_m > 0.65:
+                vy = TOF_DODGE_VY_MPS   # 右に障害物 -> 左へ回避
+                tag = f"{tag}+DODGE_L"
+            elif l_m < r_m and r_m > 0.65:
+                vy = -TOF_DODGE_VY_MPS  # 左に障害物 -> 右へ回避
+                tag = f"{tag}+DODGE_R"
+
+        return vx, vy, az, tag
+
     def _compute_safe_cmd(self):
         now = time.time()
         if (now - self.last_vision_ts) > VISION_TIMEOUT_S:
-            return 0.0, 0.0, "TIMEOUT"
+            return self._apply_tof_safety(0.0, 0.0, 0.0, "TIMEOUT")
 
-        # 人物ロスト時: 0.15s で即 vx=0 ブレーキし、最後に見えた方向へその場振り向き
-        lost_dt = now - self.last_person_ts
-        if lost_dt > VX_LOSS_BRAKE_S or self.area < MIN_VALID_AREA:
-            if self.last_seen_dir != 0.0 and lost_dt <= TURN_SEARCH_S:
-                return 0.0, self.yaw_sign * self.last_seen_dir * TURN_SEARCH_YAW, "TURN_SEARCH"
-            return 0.0, 0.0, "LOSS_BRAKE"
+        if (now - self.last_person_ts) > PERSON_HOLD_S or self.area < MIN_VALID_AREA:
+            if (now - self.last_close_ts) <= BLIND_RETREAT_S:
+                return self._apply_tof_safety(-BLIND_RETREAT_MPS, 0.0, 0.0, "BLIND_RETREAT")
+            if self.last_edge_dir != 0.0 and (now - self.last_edge_ts) <= EDGE_SEARCH_S:
+                return self._apply_tof_safety(0.0, 0.0, self.yaw_sign * self.last_edge_dir * EDGE_SEARCH_YAW, "EDGE_SEARCH")
+            return self._apply_tof_safety(0.0, 0.0, 0.0, "SEARCH_HOVER")
 
-        # 1. 高速旋回 (0.40〜2.00 rad/s)
         az = 0.0
         abs_ex = abs(self.err_x)
         if abs_ex > DEADBAND_X:
-            raw_az = self.yaw_sign * self.err_x * YAW_GAIN
-            az = clamp_with_min(raw_az, MIN_YAW_RAD, MAX_YAW_RAD)
+            mag = min(MAX_YAW_RAD, (abs_ex - DEADBAND_X) * YAW_SLOPE)
+            sign_ex = 1.0 if self.err_x > 0.0 else -1.0
+            az = self.yaw_sign * sign_ex * mag
 
-        # 2. 前後距離制御 (0.085..0.145 ≒ 0.70〜0.95m 維持)
+        if self.area >= AREA_LENS_LIMIT:
+            return self._apply_tof_safety(-MAX_BACK_MPS, 0.0, 0.0, "TOO_CLOSE_BACK")
+
+        if abs_ex > TURN_ONLY_ERR_X:
+            return self._apply_tof_safety(0.0, 0.0, az, "TURN_IN_PLACE")
+
         vx = 0.0
         tag = "HOLD_DIST"
-        if self.area >= AREA_LENS_LIMIT:
-            return -MAX_BACK_MPS, 0.0, "TOO_CLOSE_BACK"
-        elif self.area > AREA_HOLD_MAX:
-            if abs_ex > RETREAT_TURN_ONLY_X:
-                return 0.0, az, "CLOSE_TURN"
-            raw_vx = -(self.area - AREA_HOLD_MAX) * 3.8
+        if self.area > AREA_HOLD_MAX:
+            raw_vx = -(self.area - AREA_HOLD_MAX) * 2.5
             vx = -clamp_with_min(abs(raw_vx), MIN_BACK_MPS, MAX_BACK_MPS)
             az = max(-RETREAT_MAX_YAW, min(RETREAT_MAX_YAW, az))
             tag = "RETREAT"
         elif self.area < AREA_HOLD_MIN:
-            raw_vx = (AREA_HOLD_MIN - self.area) * 5.5
+            raw_vx = (AREA_HOLD_MIN - self.area) * 3.0
             vx = clamp_with_min(raw_vx, MIN_FWD_MPS, MAX_FWD_MPS)
-            if abs_ex > 0.45:
-                vx *= 0.20
-                tag = "TURN_APPROACH"
-            else:
-                tag = "APPROACH"
+            tag = "APPROACH"
 
-        return vx, az, tag
+        return self._apply_tof_safety(vx, 0.0, az, tag)
 
-    def on_timer_20hz(self):
-        vx, az, tag = self._compute_safe_cmd()
+    def on_timer_10hz(self):
+        vx, vy, az, tag = self._compute_safe_cmd()
         now = time.time()
 
-        if now - self.last_log_ts >= 0.8 and (now - self.last_vision_ts) <= 1.5:
+        if now - self.last_log_ts >= 1.0 and ((now - self.last_vision_ts) <= 1.5 or (now - self.last_tof_ts) <= 1.5):
             self.last_log_ts = now
             state_str = "ACTIVE" if (self.enabled and self.armed and self.mode == "GUIDED") else "STANDBY"
+            tof_str = f"tof(L={self.tof_left_m:.2f},C={self.tof_center_m:.2f},R={self.tof_right_m:.2f})" if (now - self.last_tof_ts) <= TOF_TIMEOUT_S else "tof=OFF"
             self.get_logger().info(
-                f"[{state_str}:{tag}] area={self.area:.2f} err_x={self.err_x:+.2f} "
-                f"-> cmd(vx={vx:+.2f}m/s, yaw={az:+.2f}rad/s)"
+                f"[{state_str}:{tag}] area={self.area:.2f} err_x={self.err_x:+.2f} {tof_str} "
+                f"-> cmd(vx={vx:+.2f}, vy={vy:+.2f}, yaw={az:+.2f})"
             )
 
         if not self.enabled or not self.armed or self.mode != "GUIDED":
@@ -196,6 +254,7 @@ class DroneFollowNode(Node):
 
         cmd = Twist()
         cmd.linear.x = float(vx)
+        cmd.linear.y = float(vy)
         cmd.angular.z = float(az)
         self.pub_vel.publish(cmd)
 
