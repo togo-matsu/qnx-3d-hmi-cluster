@@ -40,6 +40,8 @@ class DroneTeleopNode(Node):
         self.pub_mode = self.create_publisher(String, "/drone/cmd_mode", 10)
         self.pub_vel = self.create_publisher(Twist, "/drone/cmd_vel", 10)
         self.pub_disarm = self.create_publisher(Bool, "/drone/force_disarm", 10)
+        self.pub_throw = self.create_publisher(Bool, "/drone/cmd_throw", 10)
+        self.pub_catch = self.create_publisher(Bool, "/drone/cmd_catch", 10)
         self.pub_follow = self.create_publisher(Bool, "/drone/follow_enable", 10)
         self.follow_on = False
 
@@ -137,6 +139,12 @@ def main(args=None):
                     node.send_emergency()
                     if ch == "\x03":
                         break
+                elif ch == "g":
+                    b = Bool(); b.data = True; node.pub_throw.publish(b)
+                    print("\r\n[CMD] THROW READY (12s)\r\n", end="", flush=True)
+                elif ch == "c":
+                    b = Bool(); b.data = True; node.pub_catch.publish(b)
+                    print("\r\n[CMD] CATCH READY (15s)\r\n", end="", flush=True)
                 elif ch == "t":
                     node.send_takeoff(0.85)
                 elif ch == "l":

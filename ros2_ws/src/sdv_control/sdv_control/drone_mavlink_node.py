@@ -62,6 +62,8 @@ class DroneMavlinkNode(Node):
         self.create_subscription(Twist, "/drone/cmd_vel", self.on_vel, 10)
         self.create_subscription(Bool, "/drone/estop", self.on_estop, 10)
         self.create_subscription(Bool, "/drone/force_disarm", self.on_force_disarm, 10)
+        self.create_subscription(Bool, "/drone/cmd_throw", self.on_throw, 10)
+        self.create_subscription(Bool, "/drone/cmd_catch", self.on_catch, 10)
 
         self.mav_lock = threading.Lock()
         self.mav = mavutil.mavlink_connection(
@@ -229,7 +231,8 @@ class DroneMavlinkNode(Node):
                 ekf_m = float(s.get("ekf_alt", 0.0))
                 ekf_rel = ekf_m - float(getattr(self, "_ekf_alt_zero", 0.0))
                 # 転倒(>35度)のみ緊急モーター停止
-                if (r_deg > 35.0 or p_deg > 35.0) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
+                tilt_kill_deg = 65.0 if time.time() < getattr(self, "_throw_grace_until", 0.0) else 35.0
+                if (r_deg > tilt_kill_deg or p_deg > tilt_kill_deg) and (time.time() - getattr(self, "_last_kill_t", 0.0) > 0.15):
                     self._last_kill_t = time.time()
                     self._takeoff_abort = True
                     self._guided_hold_active = False
@@ -359,6 +362,8 @@ class DroneMavlinkNode(Node):
             self._soft_land_busy = False
 
     def _send_mode(self, mode_str: str, raw: bool = False):
+        if mode_str == 'LAND' and hasattr(self, '_set_lua_flags'):
+            self._set_lua_flags(0, 0)
         if mode_str == 'LAND' and not raw:
             if getattr(self, '_soft_land_busy', False):
                 self._soft_land_abort = True
@@ -603,11 +608,48 @@ class DroneMavlinkNode(Node):
             self._send_mode("LAND")
             self._emit_status("E-STOP triggered -> LAND")
 
+    def _set_lua_flags(self, u1: int, u2: int):
+        with self.mav_lock:
+            self.mav.mav.param_set_send(
+                self.target_sys, self.target_comp, b"SCR_USER1", float(u1),
+                mavutil.mavlink.MAV_PARAM_TYPE_INT8,
+            )
+            self.mav.mav.param_set_send(
+                self.target_sys, self.target_comp, b"SCR_USER2", float(u2),
+                mavutil.mavlink.MAV_PARAM_TYPE_INT8,
+            )
+
+    def on_throw(self, msg: Bool):
+        if not msg.data:
+            self._set_lua_flags(0, 0)
+            return
+        if self.state.get("armed"):
+            self._emit_status("THROW rejected: disarm first")
+            return
+        if not self.origin_sent:
+            self.send_ekf_origin()
+            self.origin_sent = True
+        self._throw_grace_until = time.time() + 14.0
+        self._set_lua_flags(1, 0)
+        self._emit_status("THROW ARMED -> toss gently within 12s (press x to cancel)")
+
+    def on_catch(self, msg: Bool):
+        if not msg.data:
+            self._set_lua_flags(0, 0)
+            return
+        if not self.state.get("armed"):
+            self._emit_status("CATCH rejected: not flying")
+            return
+        self._set_lua_flags(0, 1)
+        self._emit_status("CATCH ARMED -> place palm under drone within 15s")
+
     def on_force_disarm(self, msg: Bool):
         if msg.data:
             for _ in range(3):
                 self._send_arm(False, force=True)
                 time.sleep(0.05)
+            self._throw_grace_until = 0.0
+            self._set_lua_flags(0, 0)
             self._emit_status("FORCE DISARM triggered -> Motors cut off")
 
     def on_vel(self, msg: Twist):
@@ -683,6 +725,11 @@ class DroneMavlinkNode(Node):
                 text = str(msg.text).strip("\x00").strip()
                 if text:
                     self.get_logger().info(f"[FC] {text}")
+                    if "THROW COMPLETE" in text:
+                        self._guided_hold_active = True
+                        self._throw_grace_until = time.time() + 2.5
+                    elif "THROW ABORT" in text or "THROW TIMEOUT" in text or "THROW CEILING" in text:
+                        self._throw_grace_until = 0.0
                     st = String()
                     st.data = text
                     self.pub_status.publish(st)
