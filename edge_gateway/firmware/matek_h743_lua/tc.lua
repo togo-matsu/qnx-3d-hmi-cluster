@@ -1,4 +1,4 @@
--- tc.lua (v9.7): Velocity-Arrested Horizontal Drop & Throw + Catch
+-- tc.lua (v9.10): Velocity-Arrested Horizontal Drop & Throw + Catch
 local M_STAB, M_ALTH, M_GUID, M_LAND = 0, 2, 4, 9
 local S_IDLE, S_WAIT, S_REC, S_HO, S_GHLD, S_CATCH = 0, 1, 2, 3, 4, 5
 
@@ -98,7 +98,7 @@ end
 
 param:set("SCR_USER1", 0); param:set("SCR_USER2", 0)
 param:set("ANGLE_MAX", 1000); param:set("DISARM_DELAY", 2)
-gcs:send_text(6, "THROW_CATCH Lua v9.7 ready")
+gcs:send_text(6, "THROW_CATCH Lua v9.10 ready")
 
 function update()
   local u1 = param:get("SCR_USER1") or 0
@@ -119,7 +119,7 @@ function update()
       set_rc(1100); vehicle:set_mode(M_STAB); arming:arm()
       st, t0, had_imp, ann = S_WAIT, now, false, false
       lg_n, lv_n, cl_n, stop_n, arr_ms, a_rng = 0, 0, 0, 0, 0, {}
-      gcs:send_text(6, "THROW READY v9.7 (idle 12s): level drop ok")
+      gcs:send_text(6, "THROW READY v9.10 (idle 12s): level drop ok")
       return update, 20
     elseif u2 == 1 then
       if not arming:is_armed() then
@@ -176,7 +176,7 @@ function update()
       if #a_rng > 4 then table.remove(a_rng, 1) end
       if #a_rng >= 3 and (a_rng[#a_rng] - a_rng[1]) < -2.0 then tof_fall = true end
     end
-    local hi = (vr >= 125)
+    local hi = (vr >= 135)
     if tilt > 22.0 and el < 650 then set_rc(1340); return update, 20 end
     arr_ms = arr_ms + 20
     if not ann then
@@ -187,16 +187,19 @@ function update()
     local fast_fall = (vz ~= nil and vz > 0.65) or (not has_v and arr_ms <= 300)
     local falling = tof_fall or (vz ~= nil and vz > 0.18) or (not has_v and arr_ms < 460)
     local climbing = (vz ~= nil and vz < -0.20)
-    if hi then set_rc(1440)
+    if hi and not falling then set_rc(1440)
     elseif climbing then set_rc(1450)
-    elseif fast_fall and arr_ms <= 360 then set_rc(1710)
-    elseif falling and arr_ms <= 620 then set_rc(1655)
-    elseif falling and arr_ms <= 820 then set_rc(1610)
+    elseif arr_ms <= 20 then set_rc(1520)
+    elseif arr_ms <= 40 then set_rc(1600)
+    elseif arr_ms <= 60 then set_rc(1660)
+    elseif fast_fall and arr_ms <= 380 then set_rc(1705)
+    elseif falling and arr_ms <= 640 then set_rc(1660)
+    elseif falling and arr_ms <= 840 then set_rc(1610)
     else set_rc(1515) end
     local is_lv = (lv_n >= 3)
     stop_n = (not falling and is_lv) and (stop_n + 1) or 0
-    if (hi and is_lv) or (arr_ms >= 200 and stop_n >= 3) or arr_ms >= 840 or el >= 1300 then
-      if vr > 0 and vr < 25 then
+    if (hi and not falling and is_lv) or (arr_ms >= 200 and stop_n >= 3) or arr_ms >= 840 or el >= 1300 then
+      if vr > 0 and vr < 12 then
         param:set("ANGLE_MAX", 1000); param:set("DISARM_DELAY", 2)
         vehicle:set_mode(M_LAND); clr_rc(); param:set("SCR_USER1", 0); st = S_IDLE
         gcs:send_text(4, string.format("THROW LOW ALT LAND (%.0fcm)", vr))
