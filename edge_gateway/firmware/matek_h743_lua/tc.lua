@@ -1,4 +1,4 @@
--- tc.lua (v9.10): Velocity-Arrested Horizontal Drop & Throw + Catch
+-- tc.lua (v9.12): Velocity-Arrested Horizontal Drop & Throw + Catch
 local M_STAB, M_ALTH, M_GUID, M_LAND = 0, 2, 4, 9
 local S_IDLE, S_WAIT, S_REC, S_HO, S_GHLD, S_CATCH = 0, 1, 2, 3, 4, 5
 
@@ -46,7 +46,8 @@ local function send_vz(vz)
   vehicle:set_target_velocity_NED(v)
 end
 
-local function hold_tof_alt(vr, tgt_cm)
+local function hold_tof_alt(vr, tgt_cm, max_up)
+  local mu = max_up or 0.50
   local pos = ahrs:get_relative_position_NED_origin()
   if pos ~= nil and vr > 0 then
     local err_up = (tgt_cm - vr) / 100.0
@@ -56,11 +57,11 @@ local function hold_tof_alt(vr, tgt_cm)
     local vel = Vector3f()
     vel:x(0); vel:y(0)
     local vz = -err_up * 1.2
-    if vz < -0.50 then vz = -0.50 elseif vz > 0.25 then vz = 0.25 end
+    if vz < -mu then vz = -mu elseif vz > 0.25 then vz = 0.25 end
     vel:z(vz)
     if vehicle:set_target_posvel_NED(tgt, vel) then return 1 end
   end
-  send_vz((vr > 0 and vr < tgt_cm - 5) and -0.70 or 0)
+  send_vz((vr > 0 and vr < tgt_cm - 5) and -mu or 0)
   return 0
 end
 
@@ -90,15 +91,15 @@ end
 local function enter_ghld(now, vr, vz)
   param:set("ANGLE_MAX", 2500); param:set("DISARM_DELAY", 2)
   clr_rc()
-  local pv = hold_tof_alt(vr, 80.0)
-  st, t0 = S_GHLD, now
+  local pv = hold_tof_alt(vr, 80.0, 0.50)
+  st, t0, ann = S_GHLD, now, false
   local vzs = (vz ~= nil) and string.format("%+.2f", vz) or "na"
   gcs:send_text(6, string.format("THROW ARRESTED: GUIDED lift %.0fcm (vz=%s pv=%d)", vr, vzs, pv))
 end
 
 param:set("SCR_USER1", 0); param:set("SCR_USER2", 0)
 param:set("ANGLE_MAX", 1000); param:set("DISARM_DELAY", 2)
-gcs:send_text(6, "THROW_CATCH Lua v9.10 ready")
+gcs:send_text(6, "THROW_CATCH Lua v9.12 ready")
 
 function update()
   local u1 = param:get("SCR_USER1") or 0
@@ -116,10 +117,10 @@ function update()
         rst(false); return update, 100
       end
       param:set("DISARM_DELAY", 0); param:set("ANGLE_MAX", 4500)
-      set_rc(1100); vehicle:set_mode(M_STAB); arming:arm()
+      set_rc(1150); vehicle:set_mode(M_STAB); arming:arm()
       st, t0, had_imp, ann = S_WAIT, now, false, false
       lg_n, lv_n, cl_n, stop_n, arr_ms, a_rng = 0, 0, 0, 0, 0, {}
-      gcs:send_text(6, "THROW READY v9.10 (idle 12s): level drop ok")
+      gcs:send_text(6, "THROW READY v9.12 (idle 12s): level drop ok")
       return update, 20
     elseif u2 == 1 then
       if not arming:is_armed() then
@@ -141,7 +142,7 @@ function update()
     if el > 1200 and not arming:is_armed() then
       gcs:send_text(4, "THROW ABORT: disarmed"); rst(true); return update, 100
     end
-    set_rc(1100)
+    set_rc(1150)
     if el > 12000 then
       arming:disarm(); gcs:send_text(4, "THROW TIMEOUT: disarmed"); rst(true); return update, 100
     end
@@ -154,7 +155,7 @@ function update()
       local th = had_imp and 5.2 or 4.8
       lg_n = (g < th) and (lg_n + 1) or 0
       if lg_n >= 2 then
-        set_rc(1480); st, t0, ann = S_REC, now, false
+        set_rc(1460); st, t0, ann = S_REC, now, false
         lv_n, cl_n, stop_n, arr_ms, a_rng = 0, 0, 0, 0, {}
         gcs:send_text(6, "THROW DETECTED: leveling & arresting")
       end
@@ -189,12 +190,13 @@ function update()
     local climbing = (vz ~= nil and vz < -0.20)
     if hi and not falling then set_rc(1440)
     elseif climbing then set_rc(1450)
-    elseif arr_ms <= 20 then set_rc(1520)
-    elseif arr_ms <= 40 then set_rc(1600)
-    elseif arr_ms <= 60 then set_rc(1660)
-    elseif fast_fall and arr_ms <= 380 then set_rc(1705)
-    elseif falling and arr_ms <= 640 then set_rc(1660)
-    elseif falling and arr_ms <= 840 then set_rc(1610)
+    elseif arr_ms <= 20 then set_rc(1500)
+    elseif arr_ms <= 40 then set_rc(1560)
+    elseif arr_ms <= 60 then set_rc(1620)
+    elseif arr_ms <= 80 then set_rc(1670)
+    elseif fast_fall and arr_ms <= 400 then set_rc(1705)
+    elseif falling and arr_ms <= 660 then set_rc(1660)
+    elseif falling and arr_ms <= 860 then set_rc(1610)
     else set_rc(1515) end
     local is_lv = (lv_n >= 3)
     stop_n = (not falling and is_lv) and (stop_n + 1) or 0
@@ -245,8 +247,18 @@ function update()
     end
     if chk_ceil() then return update, 100 end
     local vr = get_vrng(ahrs:get_roll(), ahrs:get_pitch())
-    local pv = hold_tof_alt(vr, 80.0)
-    if vr >= 135 or el >= 2200 then
+    local tgt_cm, max_up = 80.0, 0.50
+    if el >= 1500 then
+      if not ann then
+        ann = true
+        gcs:send_text(6, string.format("THROW STAGE2: lift %.0fcm -> 110cm", vr))
+      end
+      local frac = math.min(1.0, (el - 1500) / 1500.0)
+      tgt_cm = 80.0 + 30.0 * frac
+      max_up = 0.28
+    end
+    local pv = hold_tof_alt(vr, tgt_cm, max_up)
+    if vr >= 125 or (el >= 3400 and vr >= 104) or el >= 4500 then
       send_vz(0)
       param:set("ANGLE_MAX", 1000); param:set("DISARM_DELAY", 2)
       param:set("SCR_USER1", 0); st = S_IDLE
