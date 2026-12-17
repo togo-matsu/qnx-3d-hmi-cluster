@@ -42,6 +42,9 @@ TOF_DODGE_M = 0.55          # 左右障害物スライド開始しきい値
 TOF_DODGE_MARGIN_M = 0.20   # 反対側がこれ以上空いていればスライド
 TOF_BACK_VX = -0.16         # 後退速度 [m/s]
 TOF_DODGE_VY = 0.18         # 横回避速度 [m/s] (+Y:左, -Y:右)
+TOF_REAR_STOP_M = 0.45      # 後方VL53L8CX 後退停止しきい値 [m]
+TOF_REAR_SLOW_M = 0.75      # 後方VL53L8CX 後退減速開始しきい値 [m]
+TOF_FRONT_OVERLOAD_HOLD_S = 0.40  # TMF8829 至近過負荷(0x08)直後の<1cm抜け保持 [s]
 
 # --- 距離無制限・矛盾検知型 ゴーストフィルタ ---
 TOF_FOV_ERR_X_MAX = 0.42    # VL53L8CX水平FOV(±22.5°)に対応する|err_x|範囲
@@ -75,7 +78,8 @@ class DroneFollowNode(Node):
 
         self.create_subscription(String, "/drone/vision/status", self.on_vision_status, 10)
         self.create_subscription(Int32, "/drone/vision/risk_level", self.on_risk, 10)
-        self.create_subscription(String, "/drone/tof/status", self.on_tof_status, 10)
+        self.create_subscription(String, "/drone/tof_front/status", self.on_tof_front_status, 10)
+        self.create_subscription(String, "/drone/tof/status", self.on_tof_rear_status, 10)
         self.create_subscription(Bool, "/drone/follow_enable", self.on_enable, 10)
         self.create_subscription(String, "/drone/state", self.on_state, 10)
 
@@ -102,17 +106,28 @@ class DroneFollowNode(Node):
         self.last_close_ts = 0.0
         self.last_log_ts = 0.0
 
-        self.tof_left_m = 4.0
-        self.tof_center_m = 4.0
-        self.tof_right_m = 4.0
-        self.tof_min_m = 4.0
-        self.tof_cols_m = [4.0] * 8
+        # 前方 ToF (TMF8829 16x16: /drone/tof_front/status)
+        self.tof_left_m = 6.0
+        self.tof_center_m = 6.0
+        self.tof_right_m = 6.0
+        self.tof_min_m = 6.0
+        self.tof_cols_m = [6.0] * 8
+        self.tof_front_fstat = 0
         self.last_tof_ts = 0.0
+        self.last_front_close_ts = 0.0
+
+        # 後方 ToF (VL53L8CX 8x8: /drone/tof/status)
+        self.rear_left_m = 4.0
+        self.rear_center_m = 4.0
+        self.rear_right_m = 4.0
+        self.rear_min_m = 4.0
+        self.last_rear_ts = 0.0
 
         self.create_timer(0.10, self.on_timer_10hz)
         self.get_logger().info(
-            f"Drone Follow Node ready (+VL53L8CX 8x8 ToF Avoidance + Long-Range Friendly Filter: "
-            f"minA={MIN_VALID_AREA}, conf>={CONF_ACQUIRE_MIN}, confirm={CONFIRM_FRAMES}f, close_tof_check>=A{CLOSE_CHECK_MIN_AREA})"
+            f"Drone Follow Node ready (Dual-ToF: Front TMF8829 16x16 / Rear VL53L8CX 8x8 Interlock: "
+            f"f_stop<{TOF_STOP_M}m f_back<{TOF_BACK_M}m r_stop<{TOF_REAR_STOP_M}m "
+            f"minA={MIN_VALID_AREA} conf>={CONF_ACQUIRE_MIN} confirm={CONFIRM_FRAMES}f)"
         )
 
     def _emit(self, text: str):
@@ -151,23 +166,48 @@ class DroneFollowNode(Node):
     def on_risk(self, msg: Int32):
         self.risk = int(msg.data)
 
-    def on_tof_status(self, msg: String):
+    def on_tof_front_status(self, msg: String):
         try:
             d = json.loads(msg.data)
-            self.tof_left_m = float(d.get("left_m", 4.0))
-            self.tof_center_m = float(d.get("center_m", 4.0))
-            self.tof_right_m = float(d.get("right_m", 4.0))
-            self.tof_min_m = float(d.get("min_m", min(self.tof_left_m, self.tof_center_m, self.tof_right_m)))
+            now = time.time()
+            l_m = float(d.get("left_m", 6.0))
+            c_m = float(d.get("center_m", 6.0))
+            r_m = float(d.get("right_m", 6.0))
+            min_m = float(d.get("min_m", min(l_m, c_m, r_m)))
+            fstat = int(d.get("frame_status", 0))
+
+            # 至近(12cm未満)で過負荷警告(0x08)が出た直後に<1cm抜けで遠方値へ跳んだ場合を短期保持
+            if min_m < 0.12 and (fstat & 0x08):
+                self.last_front_close_ts = now
+            elif min_m >= 5.5 and (fstat & 0x08) and (now - self.last_front_close_ts) <= TOF_FRONT_OVERLOAD_HOLD_S:
+                c_m = min(c_m, 0.10)
+                min_m = 0.10
+
+            self.tof_left_m = l_m
+            self.tof_center_m = c_m
+            self.tof_right_m = r_m
+            self.tof_min_m = min_m
+            self.tof_front_fstat = fstat
             cols = d.get("cols_m")
             if isinstance(cols, list) and len(cols) == 8:
                 self.tof_cols_m = [float(v) for v in cols]
             else:
-                self.tof_cols_m = [
-                    self.tof_left_m, self.tof_left_m, self.tof_left_m,
-                    self.tof_center_m, self.tof_center_m,
-                    self.tof_right_m, self.tof_right_m, self.tof_right_m,
-                ]
-            self.last_tof_ts = time.time()
+                self.tof_cols_m = [l_m, l_m, l_m, c_m, c_m, r_m, r_m, r_m]
+            self.last_tof_ts = now
+        except Exception:
+            pass
+
+    def on_tof_rear_status(self, msg: String):
+        try:
+            d = json.loads(msg.data)
+            l_m = float(d.get("left_m", 4.0))
+            c_m = float(d.get("center_m", 4.0))
+            r_m = float(d.get("right_m", 4.0))
+            self.rear_left_m = l_m
+            self.rear_center_m = c_m
+            self.rear_right_m = r_m
+            self.rear_min_m = float(d.get("min_m", min(l_m, c_m, r_m)))
+            self.last_rear_ts = time.time()
         except Exception:
             pass
 
@@ -297,32 +337,49 @@ class DroneFollowNode(Node):
 
     def _apply_tof_avoidance(self, vx: float, az: float, tag: str, now: float):
         vy = 0.0
-        if (now - self.last_tof_ts) > TOF_TIMEOUT_S:
-            return vx, vy, az, tag
-
-        L, C, R = self.tof_left_m, self.tof_center_m, self.tof_right_m
-        min_m = min(L, C, R)
         extra_tags = []
 
-        if min_m < TOF_BACK_M:
-            vx = min(vx, TOF_BACK_VX)
-            az = 0.0
-            tag = f"TOF_BACK({min_m:.2f}m)"
-        elif C < TOF_STOP_M or (vx > 0.0 and min_m < TOF_STOP_M):
-            if vx > 0.0:
-                vx = 0.0
-            extra_tags.append(f"TOF_STOP({min(C, min_m):.2f}m)")
-        elif vx > 0.0 and C < TOF_SLOW_M:
-            scale = max(0.25, (C - TOF_STOP_M) / max(0.05, TOF_SLOW_M - TOF_STOP_M))
-            vx *= scale
-            extra_tags.append(f"TOF_SLOW({C:.2f}m)")
+        # 1. 前方 ToF (TMF8829 16x16) による減速・停止・後退・横回避
+        if (now - self.last_tof_ts) <= TOF_TIMEOUT_S:
+            L, C, R = self.tof_left_m, self.tof_center_m, self.tof_right_m
+            min_m = min(L, C, R)
 
-        if L < TOF_DODGE_M and R > (L + TOF_DODGE_MARGIN_M):
-            vy = -TOF_DODGE_VY
-            extra_tags.append("DODGE_R")
-        elif R < TOF_DODGE_M and L > (R + TOF_DODGE_MARGIN_M):
-            vy = +TOF_DODGE_VY
-            extra_tags.append("DODGE_L")
+            if min_m < TOF_BACK_M:
+                vx = min(vx, TOF_BACK_VX)
+                az = 0.0
+                tag = f"TOF_BACK({min_m:.2f}m)"
+            elif C < TOF_STOP_M or (vx > 0.0 and min_m < TOF_STOP_M):
+                if vx > 0.0:
+                    vx = 0.0
+                extra_tags.append(f"TOF_STOP({min(C, min_m):.2f}m)")
+            elif vx > 0.0 and C < TOF_SLOW_M:
+                scale = max(0.25, (C - TOF_STOP_M) / max(0.05, TOF_SLOW_M - TOF_STOP_M))
+                vx *= scale
+                extra_tags.append(f"TOF_SLOW({C:.2f}m)")
+
+            if L < TOF_DODGE_M and R > (L + TOF_DODGE_MARGIN_M):
+                vy = -TOF_DODGE_VY
+                extra_tags.append("DODGE_R")
+            elif R < TOF_DODGE_M and L > (R + TOF_DODGE_MARGIN_M):
+                vy = +TOF_DODGE_VY
+                extra_tags.append("DODGE_L")
+        else:
+            extra_tags.append("F_TOF_STALE")
+
+        # 2. 後方 ToF (VL53L8CX 8x8) による後退時インターロック
+        if (now - self.last_rear_ts) <= TOF_TIMEOUT_S:
+            r_min = self.rear_min_m
+            if vx < 0.0:
+                if r_min < TOF_REAR_STOP_M:
+                    vx = 0.0
+                    extra_tags.append(f"REAR_STOP({r_min:.2f}m)")
+                elif r_min < TOF_REAR_SLOW_M:
+                    r_scale = max(0.25, (r_min - TOF_REAR_STOP_M) / max(0.05, TOF_REAR_SLOW_M - TOF_REAR_STOP_M))
+                    vx *= r_scale
+                    extra_tags.append(f"REAR_SLOW({r_min:.2f}m)")
+        elif vx < 0.0:
+            vx = 0.0
+            extra_tags.append("R_TOF_STALE")
 
         if extra_tags:
             tag = f"{tag}+{'+'.join(extra_tags)}"
@@ -336,12 +393,24 @@ class DroneFollowNode(Node):
         if now - self.last_log_ts >= 1.0:
             self.last_log_ts = now
             state_str = "ACTIVE" if (self.enabled and self.armed and self.mode == "GUIDED") else "STANDBY"
-            disp_a = self.area if self.person_detected else self.raw_area
-            disp_ex = self.err_x if self.person_detected else self.raw_err_x
-            disp_c = self.conf if self.person_detected else self.raw_conf
+            hold_active = self.person_detected or (
+                (now - self.last_person_ts) <= PERSON_HOLD_S and self.area >= MIN_VALID_AREA
+            )
+            disp_a = self.area if hold_active else self.raw_area
+            disp_ex = self.err_x if hold_active else self.raw_err_x
+            disp_c = self.conf if hold_active else self.raw_conf
+            hold_tag = "(H)" if (hold_active and not self.person_detected) else ""
+            f_str = (
+                f"F(L={self.tof_left_m:.2f},C={self.tof_center_m:.2f},R={self.tof_right_m:.2f})"
+                if (now - self.last_tof_ts) <= TOF_TIMEOUT_S else "F(STALE)"
+            )
+            r_str = (
+                f"R({self.rear_min_m:.2f})"
+                if (now - self.last_rear_ts) <= TOF_TIMEOUT_S else "R(STALE)"
+            )
             self.get_logger().info(
-                f"[{state_str}:{tag}] area={disp_a:.2f} err_x={disp_ex:+.2f} conf={disp_c:.2f} "
-                f"tof(L={self.tof_left_m:.2f},C={self.tof_center_m:.2f},R={self.tof_right_m:.2f}) "
+                f"[{state_str}:{tag}] area={disp_a:.2f}{hold_tag} err_x={disp_ex:+.2f} conf={disp_c:.2f} "
+                f"{f_str} {r_str} "
                 f"-> cmd(vx={vx:+.2f}, vy={vy:+.2f}, yaw={az:+.2f})"
             )
 

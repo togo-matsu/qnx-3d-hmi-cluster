@@ -22,6 +22,7 @@ setup(
     entry_points={
         'console_scripts': [
             'drone_tof_node = sdv_control.drone_tof_node:main',
+            'drone_tmf_node = sdv_control.drone_tmf_node:main',
             'drone_follow_node = sdv_control.drone_follow_node:main',
             'drone_teleop_node = sdv_control.drone_teleop_node:main',
             'drone_mavlink_node = sdv_control.drone_mavlink_node:main',
