@@ -305,8 +305,8 @@ class DroneMavlinkNode(Node):
                         0.0, 0.0, 0.0, 0.0, 0.0,
                     )
                 time.sleep(0.1)
-            # Stage 2: 床直前 (0.12m) まで GUIDED 位置ロックで垂直降下
-            self._emit_status('Soft Land 2/3: GUIDED descent to 0.12m')
+            # Stage 2: 0.22m まで GUIDED 位置ロックで垂直降下（低空フローぼやけ回避）
+            self._emit_status('Soft Land 2/3: GUIDED descent to 0.22m')
             t_end = time.time() + 8.0
             while time.time() < t_end:
                 if self._soft_land_abort or not self.state.get('armed') or self.state.get('mode') != 'GUIDED':
@@ -314,9 +314,9 @@ class DroneMavlinkNode(Node):
                 rng = float(self.state.get('range_m', 0.0))
                 has_ts = hasattr(self, '_last_valid_rng_ts')
                 rng_fresh = (time.time() - getattr(self, '_last_valid_rng_ts', 0.0) < 0.35) if has_ts else True
-                if rng_fresh and (0.008 <= rng <= 0.12):
+                if rng_fresh and (0.008 <= rng <= 0.22):
                     break
-                vz_cmd = 0.12 if (rng_fresh and rng <= 0.25) else 0.18
+                vz_cmd = 0.15 if (rng_fresh and rng <= 0.32) else 0.20
                 with self.mav_lock:
                     self.mav.mav.set_position_target_local_ned_send(
                         0, self.target_sys, self.target_comp,
@@ -353,7 +353,7 @@ class DroneMavlinkNode(Node):
                         return
                 else:
                     touch_hits = 0
-                self._send_rc_override(1500, 1500, max(1100, rc_trim - 130), 1500)
+                self._send_rc_override(1500, 1500, max(1100, rc_trim - 200), 1500)
                 time.sleep(0.04)
             self._send_rc_override(0, 0, 0, 0)
             if not self._soft_land_abort and self.state.get('armed'):

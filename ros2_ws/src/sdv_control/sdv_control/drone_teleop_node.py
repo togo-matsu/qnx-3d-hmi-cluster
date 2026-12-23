@@ -146,7 +146,7 @@ def main(args=None):
                     b = Bool(); b.data = True; node.pub_catch.publish(b)
                     print("\r\n[CMD] CATCH READY (15s)\r\n", end="", flush=True)
                 elif ch == "t":
-                    node.send_takeoff(0.85)
+                    node.send_takeoff(1.10)
                 elif ch == "l":
                     if node.follow_on:
                         node.set_follow(False)
